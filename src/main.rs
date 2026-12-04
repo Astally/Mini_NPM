@@ -1,10 +1,20 @@
-use mini_npm::model::package_definition::PackageDefinition;
+use mini_npm::infrastructure::registry_loader::load_from_file;
+use std::path::Path;
 
 fn main() {
-    let app = PackageDefinition {
-        name: String::from("app"),
-        dependencies: vec![String::from("ui"), String::from("net")],
-    };
+    let registry_path = Path::new("data/registry.json");
 
-    println!("{app:#?}");
+    match load_from_file(registry_path) {
+        Ok(registry) => {
+            println!("Registry loaded successfully.");
+            println!("Number of packages: {}", registry.len());
+
+            for package in registry.packages() {
+                println!("- {}", package.name);
+            }
+        }
+        Err(error) => {
+            eprintln!("Failed to load registry: {error}");
+        }
+    }
 }
