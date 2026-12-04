@@ -1,0 +1,9 @@
+{
+    "app": ["ui", "net"],
+    "ui": ["core", "utils"],
+    "net": ["core"],
+    "core": ["z"],
+    "utils": [],
+    "z": [],
+    "logger": ["utils"]
+}
