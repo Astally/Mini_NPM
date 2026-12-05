@@ -66,9 +66,17 @@ impl CommandInterface {
 
             let mut input = String::new();
 
-            if reader.read_line(&mut input)? == 0 {
-                writeln!(writer)?;
-                break;
+            match reader.read_line(&mut input) {
+                Ok(0) => {
+                    writeln!(writer)?;
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    writeln!(writer)?;
+                    writeln!(writer, "Input error: {error}. Exiting.")?;
+                    break;
+                }
             }
 
             match parse_command(&input) {
@@ -134,10 +142,18 @@ impl CommandInterface {
 
             let mut input = String::new();
 
-            if reader.read_line(&mut input)? == 0 {
-                writeln!(writer)?;
-                writeln!(writer, "Input closed. Exiting.")?;
-                return Ok(None);
+            match reader.read_line(&mut input) {
+                Ok(0) => {
+                    writeln!(writer)?;
+                    writeln!(writer, "Input closed. Exiting.")?;
+                    return Ok(None);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    writeln!(writer)?;
+                    writeln!(writer, "Input error: {error}. Exiting.")?;
+                    return Ok(None);
+                }
             }
 
             match input.trim().to_ascii_lowercase().as_str() {
@@ -360,41 +376,34 @@ fn parse_command(input: &str) -> Result<Option<Command>, CommandParseError> {
         return Ok(None);
     };
 
-    match command_name {
+    let command = match command_name {
         "install" | "remove" => {
             let package_name = parts
                 .next()
                 .ok_or_else(|| CommandParseError::MissingPackageName(command_name.to_owned()))?;
 
-            if parts.next().is_some() {
-                return Err(CommandParseError::UnexpectedArguments(
-                    command_name.to_owned(),
-                ));
-            }
-
             if command_name == "install" {
-                Ok(Some(Command::Install(package_name.to_owned())))
+                Command::Install(package_name.to_owned())
             } else {
-                Ok(Some(Command::Remove(package_name.to_owned())))
+                Command::Remove(package_name.to_owned())
             }
         }
-        "list" | "history" | "help" | "exit" | "quit" => {
-            if parts.next().is_some() {
-                return Err(CommandParseError::UnexpectedArguments(
-                    command_name.to_owned(),
-                ));
-            }
+        "list" => Command::List,
+        "history" => Command::History,
+        "help" => Command::Help,
+        "exit" | "quit" => Command::Exit,
+        _ => {
+            return Err(CommandParseError::UnknownCommand(command_name.to_owned()));
+        }
+    };
 
-            match command_name {
-                "list" => Ok(Some(Command::List)),
-                "history" => Ok(Some(Command::History)),
-                "help" => Ok(Some(Command::Help)),
-                "exit" | "quit" => Ok(Some(Command::Exit)),
-                _ => unreachable!(),
-            }
-        }
-        _ => Err(CommandParseError::UnknownCommand(command_name.to_owned())),
+    if parts.next().is_some() {
+        return Err(CommandParseError::UnexpectedArguments(
+            command_name.to_owned(),
+        ));
     }
+
+    Ok(Some(command))
 }
 
 #[cfg(test)]
@@ -419,6 +428,74 @@ mod tests {
         }
 
         PackageManager::new(registry)
+    }
+
+    struct FailingReader {
+        input: Cursor<&'static [u8]>,
+    }
+
+    impl FailingReader {
+        fn new(input: &'static [u8]) -> Self {
+            Self {
+                input: Cursor::new(input),
+            }
+        }
+    }
+
+    impl std::io::Read for FailingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            std::io::Read::read(&mut self.input, buffer)
+        }
+    }
+
+    impl std::io::BufRead for FailingReader {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            let buffer = std::io::BufRead::fill_buf(&mut self.input)?;
+
+            if buffer.is_empty() {
+                Err(std::io::Error::other("simulated input failure"))
+            } else {
+                Ok(buffer)
+            }
+        }
+
+        fn consume(&mut self, amount: usize) {
+            std::io::BufRead::consume(&mut self.input, amount);
+        }
+    }
+
+    #[test]
+    fn exits_cleanly_when_reading_command_fails() {
+        let mut interface = CommandInterface::new(create_manager());
+
+        let mut reader = FailingReader::new(b"");
+        let mut writer = Vec::new();
+
+        let result = interface.run_with_io(&mut reader, &mut writer);
+
+        let output = String::from_utf8(writer).unwrap();
+
+        assert!(result.is_ok());
+        assert!(output.contains("Input error: simulated input failure. Exiting."));
+        assert!(interface.manager.installed_store().is_empty());
+        assert!(interface.manager.command_history().is_empty());
+    }
+
+    #[test]
+    fn exits_cleanly_when_reading_confirmation_fails() {
+        let mut interface = CommandInterface::new(create_manager());
+
+        let mut reader = FailingReader::new(b"install app\n");
+        let mut writer = Vec::new();
+
+        let result = interface.run_with_io(&mut reader, &mut writer);
+
+        let output = String::from_utf8(writer).unwrap();
+
+        assert!(result.is_ok());
+        assert!(output.contains("Input error: simulated input failure. Exiting."));
+        assert!(interface.manager.installed_store().is_empty());
+        assert!(interface.manager.command_history().is_empty());
     }
 
     #[test]
