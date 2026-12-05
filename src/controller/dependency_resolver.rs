@@ -1,6 +1,7 @@
 use crate::data_structures::linked_list::LinkedList;
 use crate::data_structures::queue::Queue;
 use crate::data_structures::stack::Stack;
+use crate::model::installed_store::InstalledStore;
 use crate::model::package_registry::PackageRegistry;
 use std::error::Error;
 use std::fmt;
@@ -44,6 +45,79 @@ impl fmt::Display for ResolutionError {
 
 impl Error for ResolutionError {}
 
+#[derive(Debug)]
+pub struct RemovalPlan {
+    packages_to_remove: LinkedList<String>,
+    packages_to_keep: LinkedList<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RemovalError {
+    PackageNotInstalled(String),
+    CannotRemoveDependency(String),
+    RequiredByInstalledPackage {
+        package_name: String,
+        dependent_package: String,
+    },
+    PackageNotFound(String),
+    DependencyNotInstalled {
+        package_name: String,
+        dependency_name: String,
+    },
+}
+
+impl RemovalPlan {
+    pub fn packages_to_remove(&self) -> impl Iterator<Item = &str> {
+        self.packages_to_remove.iter().map(String::as_str)
+    }
+
+    pub fn packages_to_keep(&self) -> impl Iterator<Item = &str> {
+        self.packages_to_keep.iter().map(String::as_str)
+    }
+}
+
+impl fmt::Display for RemovalError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PackageNotInstalled(package_name) => {
+                write!(formatter, "Package '{package_name}' is not installed")
+            }
+            Self::CannotRemoveDependency(package_name) => {
+                write!(
+                    formatter,
+                    "Package '{package_name}' is installed only as a dependency"
+                )
+            }
+            Self::RequiredByInstalledPackage {
+                package_name,
+                dependent_package,
+            } => {
+                write!(
+                    formatter,
+                    "Package '{package_name}' is required by installed package '{dependent_package}'"
+                )
+            }
+            Self::PackageNotFound(package_name) => {
+                write!(
+                    formatter,
+                    "Package '{package_name}' does not exist in the registry"
+                )
+            }
+            Self::DependencyNotInstalled {
+                package_name,
+                dependency_name,
+            } => {
+                write!(
+                    formatter,
+                    "Package '{package_name}' depends on '{dependency_name}', but it is not installed"
+                )
+            }
+        }
+    }
+}
+
+impl Error for RemovalError {}
+
 impl DependencyResolver {
     pub fn new() -> Self {
         Self
@@ -61,6 +135,141 @@ impl DependencyResolver {
         self.validate_dependencies(registry, package_name)?;
 
         self.build_install_order(registry, package_name)
+    }
+
+    pub fn plan_removal(
+        &self,
+        registry: &PackageRegistry,
+        installed_store: &InstalledStore,
+        package_name: &str,
+    ) -> Result<RemovalPlan, RemovalError> {
+        let installed_package = installed_store
+            .get_package(package_name)
+            .ok_or_else(|| RemovalError::PackageNotInstalled(package_name.to_owned()))?;
+
+        if !installed_package.is_direct() {
+            return Err(RemovalError::CannotRemoveDependency(
+                package_name.to_owned(),
+            ));
+        }
+
+        for installed_package in installed_store.packages() {
+            if installed_package.name() == package_name {
+                continue;
+            }
+
+            let definition = registry
+                .get_package(installed_package.name())
+                .ok_or_else(|| {
+                    RemovalError::PackageNotFound(installed_package.name().to_owned())
+                })?;
+
+            if definition
+                .dependencies
+                .iter()
+                .any(|dependency_name| dependency_name == package_name)
+            {
+                return Err(RemovalError::RequiredByInstalledPackage {
+                    package_name: package_name.to_owned(),
+                    dependent_package: installed_package.name().to_owned(),
+                });
+            }
+        }
+
+        let target_closure = Self::collect_dependency_closure(
+            registry,
+            installed_store,
+            std::iter::once(package_name.to_owned()),
+        )?;
+
+        let remaining_direct_roots = installed_store
+            .packages()
+            .iter()
+            .filter(|package| package.is_direct() && package.name() != package_name)
+            .map(|package| package.name().to_owned());
+
+        let retained_closure =
+            Self::collect_dependency_closure(registry, installed_store, remaining_direct_roots)?;
+
+        let mut packages_to_remove = LinkedList::new();
+        let mut packages_to_keep = LinkedList::new();
+
+        for installed_package in installed_store.packages() {
+            let package_name = installed_package.name();
+
+            let belongs_to_target = target_closure.iter().any(|name| name == package_name);
+
+            let is_still_required = retained_closure.iter().any(|name| name == package_name);
+
+            if belongs_to_target && !is_still_required {
+                packages_to_remove.push_front(package_name.to_owned());
+            } else {
+                packages_to_keep.push_front(package_name.to_owned());
+            }
+        }
+
+        Ok(RemovalPlan {
+            packages_to_remove,
+            packages_to_keep,
+        })
+    }
+
+    fn collect_dependency_closure(
+        registry: &PackageRegistry,
+        installed_store: &InstalledStore,
+        roots: impl Iterator<Item = String>,
+    ) -> Result<LinkedList<String>, RemovalError> {
+        let mut discovered = LinkedList::new();
+        let mut pending = Queue::new();
+
+        for root in roots {
+            if !registry.contains_package(&root) {
+                return Err(RemovalError::PackageNotFound(root));
+            }
+
+            if !installed_store.contains_package(&root) {
+                return Err(RemovalError::PackageNotInstalled(root));
+            }
+
+            let already_discovered = discovered
+                .iter()
+                .any(|discovered_name| discovered_name == &root);
+
+            if !already_discovered {
+                discovered.push_front(root.clone());
+                pending.enqueue(root);
+            }
+        }
+
+        while let Some(current_name) = pending.dequeue() {
+            let package = registry
+                .get_package(&current_name)
+                .ok_or_else(|| RemovalError::PackageNotFound(current_name.clone()))?;
+
+            for dependency_name in &package.dependencies {
+                if !registry.contains_package(dependency_name) {
+                    return Err(RemovalError::PackageNotFound(dependency_name.clone()));
+                }
+
+                if !installed_store.contains_package(dependency_name) {
+                    return Err(RemovalError::DependencyNotInstalled {
+                        package_name: current_name.clone(),
+                        dependency_name: dependency_name.clone(),
+                    });
+                }
+
+                let already_discovered = discovered
+                    .iter()
+                    .any(|discovered_name| discovered_name == dependency_name);
+
+                if !already_discovered {
+                    discovered.push_front(dependency_name.clone());
+                    pending.enqueue(dependency_name.clone());
+                }
+            }
+        }
+
+        Ok(discovered)
     }
 
     fn validate_dependencies(
@@ -245,6 +454,8 @@ impl DependencyResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::installed_package::InstallationType;
+    use crate::model::installed_store::InstalledStore;
     use crate::model::package_definition::PackageDefinition;
 
     fn create_registry(entries: &[(&str, &[&str])]) -> PackageRegistry {
@@ -263,6 +474,16 @@ mod tests {
         }
 
         registry
+    }
+
+    fn create_installed_store(entries: &[(&str, InstallationType)]) -> InstalledStore {
+        let mut store = InstalledStore::new();
+
+        for (name, installation_type) in entries {
+            store.install_package(name, *installation_type);
+        }
+
+        store
     }
 
     #[test]
@@ -376,5 +597,160 @@ mod tests {
         let package_names = result.iter().map(String::as_str).collect::<Vec<_>>();
 
         assert_eq!(package_names, vec!["core", "ui", "app"]);
+    }
+
+    #[test]
+    fn plans_cascading_removal_of_unused_dependencies() {
+        let registry = create_registry(&[("app", &["ui"]), ("ui", &["core"]), ("core", &[])]);
+
+        let installed_store = create_installed_store(&[
+            ("app", InstallationType::Direct),
+            ("ui", InstallationType::Dependency),
+            ("core", InstallationType::Dependency),
+        ]);
+
+        let resolver = DependencyResolver::new();
+
+        let plan = resolver
+            .plan_removal(&registry, &installed_store, "app")
+            .unwrap();
+
+        let packages_to_remove = plan.packages_to_remove().collect::<Vec<_>>();
+
+        assert_eq!(packages_to_remove.len(), 3);
+        assert!(packages_to_remove.contains(&"app"));
+        assert!(packages_to_remove.contains(&"ui"));
+        assert!(packages_to_remove.contains(&"core"));
+        assert_eq!(plan.packages_to_keep().count(), 0);
+    }
+
+    #[test]
+    fn keeps_shared_dependency_required_by_another_direct_package() {
+        let registry = create_registry(&[
+            ("app", &["ui"]),
+            ("ui", &["core"]),
+            ("logger", &["core"]),
+            ("core", &[]),
+        ]);
+
+        let installed_store = create_installed_store(&[
+            ("app", InstallationType::Direct),
+            ("ui", InstallationType::Dependency),
+            ("core", InstallationType::Dependency),
+            ("logger", InstallationType::Direct),
+        ]);
+
+        let resolver = DependencyResolver::new();
+
+        let plan = resolver
+            .plan_removal(&registry, &installed_store, "app")
+            .unwrap();
+
+        let packages_to_remove = plan.packages_to_remove().collect::<Vec<_>>();
+        let packages_to_keep = plan.packages_to_keep().collect::<Vec<_>>();
+
+        assert_eq!(packages_to_remove.len(), 2);
+        assert!(packages_to_remove.contains(&"app"));
+        assert!(packages_to_remove.contains(&"ui"));
+
+        assert_eq!(packages_to_keep.len(), 2);
+        assert!(packages_to_keep.contains(&"logger"));
+        assert!(packages_to_keep.contains(&"core"));
+    }
+
+    #[test]
+    fn keeps_direct_package_even_when_it_is_a_dependency() {
+        let registry =
+            create_registry(&[("app", &["plugin"]), ("plugin", &["core"]), ("core", &[])]);
+
+        let installed_store = create_installed_store(&[
+            ("app", InstallationType::Direct),
+            ("plugin", InstallationType::Direct),
+            ("core", InstallationType::Dependency),
+        ]);
+
+        let resolver = DependencyResolver::new();
+
+        let plan = resolver
+            .plan_removal(&registry, &installed_store, "app")
+            .unwrap();
+
+        let packages_to_remove = plan.packages_to_remove().collect::<Vec<_>>();
+        let packages_to_keep = plan.packages_to_keep().collect::<Vec<_>>();
+
+        assert_eq!(packages_to_remove, vec!["app"]);
+        assert!(packages_to_keep.contains(&"plugin"));
+        assert!(packages_to_keep.contains(&"core"));
+    }
+
+    #[test]
+    fn rejects_removal_of_dependency_only_package() {
+        let registry = create_registry(&[("ui", &[])]);
+        let installed_store = create_installed_store(&[("ui", InstallationType::Dependency)]);
+
+        let resolver = DependencyResolver::new();
+
+        let result = resolver.plan_removal(&registry, &installed_store, "ui");
+
+        assert_eq!(
+            result.unwrap_err(),
+            RemovalError::CannotRemoveDependency("ui".to_owned())
+        );
+    }
+
+    #[test]
+    fn rejects_removal_of_package_required_by_another_installed_package() {
+        let registry = create_registry(&[("app", &[]), ("logger", &["app"])]);
+
+        let installed_store = create_installed_store(&[
+            ("app", InstallationType::Direct),
+            ("logger", InstallationType::Direct),
+        ]);
+
+        let resolver = DependencyResolver::new();
+
+        let result = resolver.plan_removal(&registry, &installed_store, "app");
+
+        assert_eq!(
+            result.unwrap_err(),
+            RemovalError::RequiredByInstalledPackage {
+                package_name: "app".to_owned(),
+                dependent_package: "logger".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_removal_of_uninstalled_package() {
+        let registry = create_registry(&[("app", &[])]);
+        let installed_store = InstalledStore::new();
+
+        let resolver = DependencyResolver::new();
+
+        let result = resolver.plan_removal(&registry, &installed_store, "app");
+
+        assert_eq!(
+            result.unwrap_err(),
+            RemovalError::PackageNotInstalled("app".to_owned())
+        );
+    }
+
+    #[test]
+    fn reports_dependency_that_is_not_installed() {
+        let registry = create_registry(&[("app", &["ui"]), ("ui", &[])]);
+
+        let installed_store = create_installed_store(&[("app", InstallationType::Direct)]);
+
+        let resolver = DependencyResolver::new();
+
+        let result = resolver.plan_removal(&registry, &installed_store, "app");
+
+        assert_eq!(
+            result.unwrap_err(),
+            RemovalError::DependencyNotInstalled {
+                package_name: "app".to_owned(),
+                dependency_name: "ui".to_owned(),
+            }
+        );
     }
 }
