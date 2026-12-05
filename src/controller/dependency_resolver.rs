@@ -47,6 +47,7 @@ impl Error for ResolutionError {}
 
 #[derive(Debug)]
 pub struct RemovalPlan {
+    requested_package: String,
     packages_to_remove: LinkedList<String>,
     packages_to_keep: LinkedList<String>,
 }
@@ -73,6 +74,10 @@ impl RemovalPlan {
 
     pub fn packages_to_keep(&self) -> impl Iterator<Item = &str> {
         self.packages_to_keep.iter().map(String::as_str)
+    }
+
+    pub fn requested_package(&self) -> &str {
+        &self.requested_package
     }
 }
 
@@ -209,6 +214,7 @@ impl DependencyResolver {
         }
 
         Ok(RemovalPlan {
+            requested_package: package_name.to_owned(),
             packages_to_remove,
             packages_to_keep,
         })
