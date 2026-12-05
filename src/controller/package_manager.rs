@@ -10,6 +10,7 @@ pub struct InstallPlan {
     requested_package: String,
     packages_to_install: LinkedList<String>,
     packages_to_promote: LinkedList<String>,
+    packages_already_installed: LinkedList<String>,
 }
 
 impl InstallPlan {
@@ -27,6 +28,10 @@ impl InstallPlan {
 
     pub fn has_changes(&self) -> bool {
         !self.packages_to_install.is_empty() || !self.packages_to_promote.is_empty()
+    }
+
+    pub fn packages_already_installed(&self) -> impl Iterator<Item = &str> {
+        self.packages_already_installed.iter().map(String::as_str)
     }
 }
 
@@ -66,12 +71,15 @@ impl PackageManager {
 
         let mut packages_to_install = Vec::new();
         let mut packages_to_promote = Vec::new();
+        let mut packages_already_installed = Vec::new();
 
         for resolved_name in resolution_order.iter() {
             match self.installed_store.get_package(resolved_name) {
                 Some(installed_package) => {
                     if resolved_name.as_str() == package_name && !installed_package.is_direct() {
                         packages_to_promote.push(resolved_name.clone());
+                    } else {
+                        packages_already_installed.push(resolved_name.clone());
                     }
                 }
                 None => packages_to_install.push(resolved_name.clone()),
@@ -82,6 +90,7 @@ impl PackageManager {
             requested_package: package_name.to_owned(),
             packages_to_install: Self::ordered_linked_list(packages_to_install),
             packages_to_promote: Self::ordered_linked_list(packages_to_promote),
+            packages_already_installed: Self::ordered_linked_list(packages_already_installed),
         })
     }
 
@@ -253,6 +262,10 @@ mod tests {
 
         let plan = manager.plan_install("app").unwrap();
 
+        assert_eq!(
+            plan.packages_already_installed().collect::<Vec<_>>(),
+            vec!["core", "app"]
+        );
         assert!(!plan.has_changes());
         assert!(!manager.apply_install(plan));
         assert_eq!(manager.installed_store().len(), 2);
@@ -269,6 +282,10 @@ mod tests {
 
         let plan = manager.plan_install("app").unwrap();
 
+        assert_eq!(
+            plan.packages_already_installed().collect::<Vec<_>>(),
+            vec!["core"]
+        );
         assert_eq!(plan.packages_to_install().count(), 0);
         assert_eq!(plan.packages_to_promote().collect::<Vec<_>>(), vec!["app"]);
 
@@ -359,5 +376,30 @@ mod tests {
         assert!(store.contains_package("logger"));
         assert!(store.contains_package("core"));
         assert_eq!(store.len(), 2);
+    }
+
+    #[test]
+    fn separates_new_packages_from_already_installed_packages() {
+        let registry = create_registry(&[("app", &["ui"]), ("ui", &["core"]), ("core", &[])]);
+
+        let mut manager = PackageManager::new(registry);
+
+        install_package(&mut manager, "core");
+
+        let plan = manager.plan_install("app").unwrap();
+
+        assert_eq!(
+            plan.packages_to_install().collect::<Vec<_>>(),
+            vec!["ui", "app"]
+        );
+
+        assert_eq!(plan.packages_to_promote().count(), 0);
+
+        assert_eq!(
+            plan.packages_already_installed().collect::<Vec<_>>(),
+            vec!["core"]
+        );
+
+        assert!(plan.has_changes());
     }
 }
